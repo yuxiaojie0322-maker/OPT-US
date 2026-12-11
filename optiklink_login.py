@@ -80,16 +80,26 @@ def create_session():
 
 _tg_session = None
 
+def _html_escape(s: str) -> str:
+    """Telegram HTML 模式只需转义 & < >，比 MarkdownV2 的 18 个字符稳得多。
+    原实现用 parse_mode=Markdown，用户名里出现 _ * [ ] 就会 400 静默丢消息。"""
+    return (str(s).replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;"))
+
+
 def tg_send(title: str, content: str):
-    """发送 Telegram 消息（Markdown），带自动重试（3次）"""
+    """发送 Telegram 消息（HTML 模式，全字段转义），带自动重试（3次）"""
     global _tg_session
+    if not TG_BOT_TOKEN or not TG_CHAT_ID:
+        print("[Telegram] 未配置 BOT_TOKEN / CHAT_ID，跳过推送")
+        return
     if _tg_session is None:
         _tg_session = _req.Session()
         _tg_session.headers.update({"Content-Type": "application/json"})
 
     url = f"https://api.telegram.org/bot{TG_BOT_TOKEN}/sendMessage"
-    text = f"*{title}*\n\n{content}"
-    payload = {"chat_id": TG_CHAT_ID, "text": text, "parse_mode": "Markdown", "disable_web_page_preview": True}
+    text = f"<b>{_html_escape(title)}</b>\n\n{_html_escape(content)}"
+    payload = {"chat_id": TG_CHAT_ID, "text": text, "parse_mode": "HTML",
+               "disable_web_page_preview": True}
 
     for attempt in range(3):
         try:
@@ -108,6 +118,19 @@ def tg_send(title: str, content: str):
 # ─────────────────────────────────────────────────────────────
 # 登录核心流程
 # ─────────────────────────────────────────────────────────────
+def request_with_retry(session, method, url, retries=3, delay=3, **kwargs):
+    """对瞬态网络异常（如 ConnectionResetError）进行自动重试"""
+    last_err = None
+    for attempt in range(1, retries + 1):
+        try:
+            return session.request(method, url, **kwargs)
+        except (_req.exceptions.ConnectionError, _req.exceptions.Timeout) as e:
+            last_err = e
+            print(f"    ⚠️ 请求异常 (第{attempt}/{retries}次): {e}")
+            if attempt < retries:
+                time.sleep(delay)
+    raise last_err
+
 def discover_oauth_params(session):
     params = {
         "client_id": DISCORD_CLIENT_ID,
@@ -116,7 +139,7 @@ def discover_oauth_params(session):
         "scope": "identify email guilds",
     }
     print("[A] 探测 OAuth 参数...")
-    r = session.get("https://optiklink.net/auth", timeout=15, headers=HEADERS_BROWSER, allow_redirects=True)
+    r = request_with_retry(session, "GET", "https://optiklink.net/auth", timeout=15, headers=HEADERS_BROWSER, allow_redirects=True)
     print(f"    状态码: {r.status_code} 最终URL: {mask_url(r.url)}")
     found = False
     for pat in [r'https?://discord\.com(?:/api)?/oauth2/authorize[^\s\'"<>\\]+']:
@@ -178,10 +201,12 @@ def discord_authorize(session, oauth_params):
         "X-Super-Properties": "eyJvcyI6IldpbmRvd3MiLCJicm93c2VyIjoiQ2hyb21lIn0=",
     }
     
-    r = session.post("https://discord.com/api/v10/oauth2/authorize",
-                     params=post_params,
-                     json={"authorize": True, "permissions": "0"},
-                     headers=headers, timeout=15, allow_redirects=False)
+    r = request_with_retry(
+        session, "POST", "https://discord.com/api/v10/oauth2/authorize",
+        params=post_params,
+        json={"authorize": True, "permissions": "0"},
+        headers=headers, timeout=15, allow_redirects=False,
+    )
     print(f"    Discord 状态: {r.status_code}")
     
     if r.status_code == 200:
@@ -254,29 +279,50 @@ def solve_math(a, op, b):
     if op in ("*", "×"):
         return a * b
     if op in ("/", "÷"):
-        return a // b   # 题面限制 0..100，整除即可
+        # 题面可能除不尽（"7 ÷ 2"），别用 // 硬截断
+        return a / b
     raise ValueError(f"未知运算符 {op}")
 
 def read_math_question(html):
-    """取出算式原文。<strong> 整段优先，纯文本兜底。"""
-    m = VERIFY_STRONG_RE.search(html) or VERIFY_TEXT_RE.search(re.sub(r'<[^>]+>', ' ', html))
-    if not m:
-        raise RuntimeError("验证页未找到数学题")
-    return re.sub(r'\s+', ' ', m.group(1)).strip()
+    """取出算式原文。
+    优先从含 "What is" 的那段里找 <strong>，避免被导航栏/标题里的 <strong> 抢走
+    （原实现直接 search 全文第一个 <strong>，页面上有别的加粗就会把 "OptikLink" 当算式）。
+    """
+    m = VERIFY_TEXT_RE.search(re.sub(r'<[^>]+>', ' ', html))
+    if m:
+        return re.sub(r'\s+', ' ', m.group(1)).strip()
+    # 兜底：算式本身在 <strong> 里，但句子被标签切碎
+    for sm in VERIFY_STRONG_RE.finditer(html):
+        cand = re.sub(r'\s+', ' ', sm.group(1)).strip()
+        if MATH_TOKEN_RE.search(cand) and any(c.isdigit() for c in cand):
+            return cand
+    raise RuntimeError("验证页未找到数学题")
 
 def solve_math_expr(expr):
-    """按出现顺序左到右求值：'2 + 2 + 1' → 5。单步运算复用 solve_math。"""
+    """按四则运算优先级求值：'2 + 3 * 4' → 14。
+    原实现从左到右硬算（2+3=5, 5*4=20），遇到 "a + b * c" 就答错，
+    答错后服务端返回 wrong_answer 页面，脚本会误判成 Turnstile 被拒，浪费整整 5 轮重试。
+    """
     tokens = MATH_TOKEN_RE.findall(expr)
     if len(tokens) < 3 or not tokens[0].isdigit():
         raise ValueError(f"算式不完整: {expr!r}")
-    acc = int(tokens[0])
-    i = 1
-    while i < len(tokens):
-        if tokens[i].isdigit() or i + 1 >= len(tokens) or not tokens[i + 1].isdigit():
+    # 两趟：先 * / 后 + -
+    vals = [tokens[0]]
+    ops = []
+    for i in range(1, len(tokens) - 1, 2):
+        op, num = tokens[i], tokens[i + 1]
+        if not num.isdigit():
             raise ValueError(f"算式不完整: {expr!r}")
-        acc = solve_math(acc, tokens[i], int(tokens[i + 1]))
-        i += 2
-    return acc
+        if op in ("*", "×", "/", "÷"):
+            vals[-1] = solve_math(vals[-1], op, num)
+        else:
+            ops.append(op)
+            vals.append(num)
+    acc = float(vals[0])
+    for op, num in zip(ops, vals[1:]):
+        acc = solve_math(acc, op, num)
+    # 整数结果就返回整数，避免 "5.0" 这种答案被服务端判错
+    return int(acc) if float(acc).is_integer() else acc
 
 def browser_login(callback_url):
     """浏览器打开回调链接、解掉 Quick Verification，返回 (首页HTML, 最终URL)"""
@@ -348,30 +394,78 @@ def browser_login(callback_url):
         return sb.get_page_source(), sb.get_current_url()
 
 def check_dashboard_html(html, final_url):
-    """Dashboard检测 - 判断逻辑保持原始不变"""
-    info = {"logged_in": False, "username": "N/A", "expire_date": EXPIRE_DATE_RAW, "running_servers": "N/A"}
+    """Dashboard 检测。
 
-    # 原始判断逻辑
-    if "DASHBOARD" in html.upper() and "/error/" not in final_url:
-        info["logged_in"] = True
-        m = re.search(r'Welcome\s+<[^>]+>([^<]+)</[^>]+>\s+to your Dashboard', html, re.I)
-        if m:
-            info["username"] = m.group(1)
-        m2 = re.search(r'(\d+)\s+servers?', html, re.I)
-        if m2:
-            info["running_servers"] = m2.group(1)
-        # 提取到期日期
-        m3 = re.search(r'(\d{2}\.\d{2}\.\d{4})', html)
-        if m3:
-            info["expire_date"] = m3.group(1)
-            print(f"    提取到期日期: {info['expire_date']}")
+    原实现: `"DASHBOARD" in html.upper()` —— 太松。Cloudflare 拦截页、未登录首页的
+    导航栏里只要有 "Dashboard" 三个字母就算登录成功，签到实际上失败了还报 ✅。
+    现在要求同时满足: (a) 出现真正的欢迎句 或 (b) DASHBOARD 且页面明显是后台
+    （含 server/expire/username 之类的内容词），并且 (c) 不是 CF 拦截页。
+    """
+    info = {"logged_in": False, "username": "N/A", "expire_date": EXPIRE_DATE_RAW,
+            "running_servers": "N/A"}
+
+    blocked = ("Attention Required", "Sorry, you have been blocked",
+               "Just a moment", "Enable JavaScript and cookies")
+    if any(b.lower() in html.lower() for b in blocked):
+        print("    页面是 Cloudflare 拦截页，判定未登录")
+        return info
+
+    has_dashboard = "DASHBOARD" in html.upper()
+    m = re.search(r'Welcome\s+<[^>]+>([^<]+)</[^>]+>\s+to\s+your\s+Dashboard', html, re.I)
+    strong = bool(m)
+    weak = has_dashboard and any(
+        k in html.lower() for k in ("logout", "log out", "sign out", "my servers", "your servers"))
+
+    if "/error/" in final_url:
+        return info
+    if not (strong or weak):
+        return info
+
+    info["logged_in"] = True
+    if m:
+        info["username"] = m.group(1).strip()
+
+    m2 = re.search(r'(\d+)\s+servers?', html, re.I)
+    if m2:
+        info["running_servers"] = m2.group(1)
+
+    # 到期日：先找 "expire/expiry/expires/renew" 附近的日期，找不到再退回全页第一个。
+    # 页面日期两种写法都有：DD.MM.YYYY 和 YYYY.MM.DD，都要认，统一成 DD.MM.YYYY
+    # （build_report 用 "%d.%m.%Y" 解析）。
+    DATE_RE = (r'(\d{1,2}[./-]\d{1,2}[./-]\d{4}'      # 11.12.2026
+               r'|\d{4}[./-]\d{1,2}[./-]\d{1,2})')    # 2026.12.11
+    near = re.search(r'(?:expir\w*|renew\w*)[^0-9A-Za-z]{0,80}' + DATE_RE, html, re.I)
+    md = near or re.search(DATE_RE, html)
+    if md:
+        raw = md.group(1).replace("-", ".").replace("/", ".")
+        parts = raw.split(".")
+        if len(parts[0]) == 4:                       # YYYY.MM.DD -> DD.MM.YYYY
+            raw = f"{parts[2]}.{parts[1]}.{parts[0]}"
+        info["expire_date"] = raw
+        print(f"    提取到期日期: {raw}"
+              + ("（关键词邻近匹配）" if near else "（全页首个日期，可能不是到期日）"))
     return info
 
 # ─────────────────────────────────────────────────────────────
 # 服务器保活（Pterodactyl）
 # ─────────────────────────────────────────────────────────────
 def panel_headers():
-    return {"Authorization": f"Bearer {PANEL_API_KEY}", "Accept": "application/json"}
+    # Pterodactyl Client API 要求带 Accept 头，否则返回 406/422
+    return {"Authorization": f"Bearer {PANEL_API_KEY}",
+            "Accept": "application/vnd.pterodactyl.v1+json",
+            "Content-Type": "application/json"}
+
+def panel_session():
+    """面板 API 必须走代理 —— control.optiklink.net 对机房 IP 直接返回
+    Cloudflare 403「you have been blocked」，GitHub runner 的直连必然失败，
+    保活会静默跳过（check_and_start_server 把异常吞进 result["error"]）。
+    实测经住宅/REALITY 节点出口可达，返回正常的 401（缺 token）而不是 403。
+    用 socks5h 让 DNS 也在代理解析，避免本地解析出 CF 的 IPv6 后绕过代理。"""
+    s = _req.Session()
+    s.headers.update(HEADERS_BROWSER)
+    if PROXY_URL:
+        s.proxies.update({"http": PROXY_URL, "https": PROXY_URL})
+    return s
 
 def get_server_identifier(session):
     if PANEL_SERVER_ID:
@@ -400,14 +494,18 @@ def send_power_action(session, identifier, action):
 def check_and_start_server(session):
     result = {"skipped": True, "server_id": "", "status_before": "unknown", "status_after": "unknown", "action_taken": "none"}
     if not PANEL_API_KEY:
+        print("[E] 服务器保活: 未配置 PANEL_API_KEY，跳过")
         return result
     result["skipped"] = False
+    print("[E] 服务器保活: 查询状态...")
     try:
         identifier = get_server_identifier(session)
         result["server_id"] = identifier
         status = get_server_status(session, identifier)
         result["status_before"] = status
+        print(f"    服务器 {identifier} 当前状态: {status}")
         if status.lower() == "offline":
+            print("    ▶️ 检测到 offline，发送 start 指令...")
             send_power_action(session, identifier, "start")
             result["action_taken"] = "start"
             deadline = time.time() + SERVER_START_WAIT
@@ -419,10 +517,13 @@ def check_and_start_server(session):
                     break
             else:
                 result["status_after"] = get_server_status(session, identifier)
+            print(f"    启动后状态: {result['status_after']}")
         else:
             result["status_after"] = status
+            print("    ✅ 服务器在线，无需启动")
     except Exception as e:
         result["error"] = str(e)
+        print(f"    ❌ 保活失败: {e}")
     return result
 
 # ─────────────────────────────────────────────────────────────
@@ -476,7 +577,8 @@ def main():
         html, final_url = browser_login(callback_url)
         print(f"[D] Dashboard... 最终URL: {mask_url(final_url)}")
         info = check_dashboard_html(html, final_url)
-        server_result = check_and_start_server(session)
+        # 面板保活用直连 session（见 panel_session 注释）
+        server_result = check_and_start_server(panel_session())
 
         if not info["logged_in"]:
             raise RuntimeError("Dashboard 未识别为登录状态")
